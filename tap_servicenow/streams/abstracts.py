@@ -204,9 +204,9 @@ class BaseStream(ABC):
         # An all-hidden page yields an empty signature and is not a stall.
         seen_page_signature: Optional[frozenset] = None
         keys = self.key_properties
-        signature_key = (
-            keys[0] if isinstance(keys, (list, tuple)) and len(keys) == 1
-            and isinstance(keys[0], str) and keys[0] else None
+        signature_keys = (
+            keys if isinstance(keys, (list, tuple)) and keys
+            and all(isinstance(key, str) and key for key in keys) else ()
         )
         use_record_signatures = getattr(self, "_use_record_page_signatures", False)
 
@@ -251,9 +251,9 @@ class BaseStream(ABC):
                 # Detect a non-advancing cursor BEFORE emitting, so a repeated
                 # page is never sent downstream twice.
                 signature = frozenset(
-                    json.dumps(r[signature_key], sort_keys=True)
-                    if not use_record_signatures and signature_key
-                    and r.get(signature_key) not in ("", None)
+                    json.dumps([r[key] for key in signature_keys], sort_keys=True)
+                    if not use_record_signatures and signature_keys
+                    and all(r.get(key) not in ("", None) for key in signature_keys)
                     else hashlib.sha256(json.dumps(r, sort_keys=True).encode("utf-8")).digest()
                     for r in raw_records if r
                 )
@@ -610,7 +610,7 @@ class _UnsafeFullTableResume(Exception):
 
 
 class _DuplicatePrimaryKey(_UnsafeFullTableResume):
-    """A primary-key value was repeated in the ordered result."""
+    """A primary-key value was repeated within a page."""
 
 
 class _SinglePageFullTable(Exception):
@@ -709,12 +709,14 @@ class FullTableStream(BaseStream):
         if not isinstance(records, list) or not records:
             raise _UnsafeFullTableResume("resume probe returned no verifiable rows")
         previous = cursor
-        for record in records:
+        for index, record in enumerate(records):
             value = record.get(key) if isinstance(record, dict) else None
             if not isinstance(value, str) or not self._guid_pattern.fullmatch(value):
                 raise _UnsafeFullTableResume("resume probe returned invalid or unordered keys")
             if value == previous:
-                raise _DuplicatePrimaryKey("resume probe returned a duplicate primary key")
+                if index:
+                    raise _DuplicatePrimaryKey("resume probe returned a duplicate primary key")
+                raise _UnsafeFullTableResume("resume probe did not advance beyond the checkpoint")
             if value < previous:
                 raise _UnsafeFullTableResume("resume probe returned invalid or unordered keys")
             previous = value
@@ -738,6 +740,10 @@ class FullTableStream(BaseStream):
         if eligible and isinstance(original_query, str) and original_query:
             query_hash = hashlib.sha256(original_query.encode("utf-8")).hexdigest()
             checkpoint_order += f";filter_sha256={query_hash}"
+        if eligible:
+            projection = json.dumps(sorted(self.selected_fields().split(",")))
+            projection_hash = hashlib.sha256(projection.encode("utf-8")).hexdigest()
+            checkpoint_order += f";projection_sha256={projection_hash}"
         is_root = parent_obj is None and not self.parent and self.is_selected()
         if is_root and not eligible:
             LOGGER.warning(
@@ -833,12 +839,14 @@ class FullTableStream(BaseStream):
                             received_page = True
                             if not isinstance(records, list):
                                 raise _UnsafeFullTableResume("malformed page")
-                            for record in records:
+                            for index, record in enumerate(records):
                                 value = record.get(checkpoint_key) if isinstance(record, dict) else None
                                 if not isinstance(value, str) or not self._guid_pattern.fullmatch(value):
                                     raise _UnsafeFullTableResume("missing, invalid, or unordered primary key")
                                 if previous and value == previous:
-                                    raise _DuplicatePrimaryKey("duplicate primary key")
+                                    if index:
+                                        raise _DuplicatePrimaryKey("duplicate primary key within a page")
+                                    raise _UnsafeFullTableResume("duplicate primary key across pages")
                                 if previous and value < previous:
                                     raise _UnsafeFullTableResume("missing, invalid, or unordered primary key")
                                 previous = value

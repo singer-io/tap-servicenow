@@ -120,10 +120,9 @@ class TestFullTableCheckpoint(unittest.TestCase):
                 stream.sync({}, self.transformer)
 
         saved = copy.deepcopy(self.states[-1])
-        self.assertEqual(saved["bookmarks"]["table"], {
-            "resume_after": rows[3]["record_key"],
-            "resume_order": "record_key asc",
-        })
+        self.assertEqual(saved["bookmarks"]["table"]["resume_after"], rows[3]["record_key"])
+        self.assertRegex(saved["bookmarks"]["table"]["resume_order"],
+                         r"^record_key asc;projection_sha256=[0-9a-f]{64}$")
         self.source.requests.clear()
         stream.sync(saved, self.transformer)
         self.assertEqual(self.records, rows)
@@ -217,11 +216,84 @@ class TestFullTableCheckpoint(unittest.TestCase):
         self.assertEqual(self.records, rows)
         self.assertEqual(self.states, [])
 
+    def test_composite_key_detects_repeated_pages_when_values_change(self):
+        rows = [{"first": number, "second": number + 10, "value": number}
+                for number in range(1, 7)]
+        self.source = Source(rows, key="first")
+        stream = self.make_stream()
+        stream.key_properties = ["first", "second"]
+        stream.schema["properties"] = {
+            "first": {"type": "integer"}, "second": {"type": "integer"},
+            "value": {"type": "integer"},
+        }
+        changed = [dict(record, value=record["value"] + 100) for record in rows[:2]]
+        changed_again = [dict(record, value=record["value"] + 200) for record in rows[:2]]
+        self.source.make_request = MagicMock(side_effect=[
+            {"result": rows[:2]}, {"result": changed}, {"result": changed_again},
+        ])
+        with self.assertRaises(ServiceNowIncompleteSyncError):
+            stream.sync({}, self.transformer)
+        self.assertEqual(self.records, rows[:2])
+
+    def test_composite_key_distinguishes_pages_with_shared_first_key(self):
+        rows = [{"first": 1, "second": number} for number in range(1, 5)]
+        self.source = Source(rows, key="first")
+        stream = self.make_stream()
+        stream.key_properties = ["first", "second"]
+        stream.schema["properties"] = {
+            "first": {"type": "integer"}, "second": {"type": "integer"},
+        }
+        stream.sync({}, self.transformer)
+        self.assertEqual(self.records, rows)
+
+    def test_cross_page_duplicate_retains_key_based_stall_detection(self):
+        original_request = self.source.make_request
+        data_requests = 0
+
+        def request(method, endpoint, params, headers, **kwargs):
+            nonlocal data_requests
+            if params.get("sysparm_fields") == "sys_id":
+                return original_request(method, endpoint, params, headers, **kwargs)
+            data_requests += 1
+            return {"result": [dict(row(1), value=data_requests)]}
+
+        self.source.make_request = request
+        state = {}
+        with self.assertRaises(ServiceNowIncompleteSyncError):
+            self.stream.sync(state, self.transformer)
+        self.assertEqual(self.states[0]["bookmarks"]["table"]["resume_after"], row(1)["sys_id"])
+        self.assertEqual(state, {})
+        self.assertEqual(data_requests, 4)
+
+    def test_resume_probe_at_boundary_retains_key_based_stall_detection(self):
+        data_requests = 0
+
+        def request(_method, _endpoint, params, _headers, **_kwargs):
+            nonlocal data_requests
+            if params.get("sysparm_fields") == "sys_id":
+                return {"result": [row(2)]}
+            data_requests += 1
+            return {"result": [dict(row(number), value=data_requests)
+                               for number in (1, 2)]}
+
+        self.source.make_request = request
+        with self.assertRaises(ServiceNowIncompleteSyncError):
+            self.stream.sync({}, self.transformer)
+        self.assertEqual(data_requests, 3)
+        self.assertEqual(self.states, [])
+
     def test_resume_probe_error_falls_back_to_full_load(self):
+        with patch("tap_servicenow.streams.abstracts.write_record") as write:
+            def interrupted(_name, record):
+                if record == row(3):
+                    raise OSError("interrupted")
+            write.side_effect = interrupted
+            with self.assertRaises(OSError):
+                self.stream.sync({}, self.transformer)
+        state = copy.deepcopy(self.states[-1])
+        self.states.clear()
+        self.records.clear()
         self.source.reject_resume = True
-        state = {"bookmarks": {"table": {
-            "resume_after": row(2)["sys_id"], "resume_order": "sys_id asc",
-        }}}
         self.stream.sync(state, self.transformer)
         self.assertEqual(self.records, self.source.rows)
         self.assertEqual(state, {})
@@ -342,6 +414,35 @@ class TestFullTableCheckpoint(unittest.TestCase):
         stream.sync(saved, self.transformer)
         self.assertEqual(self.states[0], {})
         self.assertEqual(self.records, self.source.rows)
+
+    def test_changed_projection_invalidates_saved_position(self):
+        self.stream.metadata[("properties", "value")] = {"selected": False}
+        with patch("tap_servicenow.streams.abstracts.write_record") as write:
+            def interrupted(_name, record):
+                if record == row(3):
+                    raise OSError("interrupted")
+            write.side_effect = interrupted
+            with self.assertRaises(OSError):
+                self.stream.sync({}, self.transformer)
+        saved = copy.deepcopy(self.states[-1])
+        self.states.clear()
+        self.records.clear()
+        self.source.requests.clear()
+        self.make_stream().sync(saved, self.transformer)
+        self.assertEqual(self.states[0], {})
+        self.assertEqual(self.records, self.source.rows)
+        self.assertTrue(all("sys_id>" not in request.get("sysparm_query", "")
+                            for request in self.source.requests
+                            if request.get("sysparm_fields") != "sys_id"))
+
+    def test_checkpoint_without_projection_fingerprint_starts_full_load(self):
+        saved = {"bookmarks": {"table": {
+            "resume_after": row(2)["sys_id"], "resume_order": "sys_id asc",
+        }}}
+        self.stream.sync(saved, self.transformer)
+        self.assertEqual(self.states[0], {})
+        self.assertEqual(self.records, self.source.rows)
+        self.assertEqual(saved, {})
 
     def test_single_page_needs_no_resume_probes_or_state(self):
         self.source.rows = [row(1), row(2)]
