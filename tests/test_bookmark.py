@@ -33,5 +33,5 @@ class ServiceNowBookMarkTest(BookmarkTest, ServiceNowBaseTest):
             "cmdb_class_info": { "sys_updated_on" : "2025-01-15T00:00:00Z"},
 
         }
-
+        BookmarkTest.manipulated_streams = set(new_bookmarks)
         return new_bookmarks
