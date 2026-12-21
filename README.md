@@ -110,9 +110,8 @@ For example, an interrupted stream selecting only `sys_id` may have this state:
 ```
 
 The tap removes these fields after a successful load. It preserves unrelated
-state and does not change incremental bookmarks. Checkpoints are written only
-after the page's child work completes; a partially processed page can be
-re-read after an interruption.
+state and does not change incremental bookmarks. A partially processed page
+can be re-read after an interruption.
 
 Checkpointing requires the standard dynamic table read path, a single named
 string primary key with lowercase 32-character hexadecimal values, a reliable
@@ -120,7 +119,7 @@ count, and a working ordered range query. Keys of other types and composite
 keys fall back to a normal full load. Discovery currently assigns `sys_id` as
 the primary key to every discovered table. When both catalog key properties
 and `table-key-properties` metadata are present, they must agree. Streams with
-independently bookmarked descendants or custom child read paths are excluded.
+children are excluded, regardless of child selection or replication method.
 Existing encoded filters are retained, including `^OR` and `^NQ` branches;
 queries with an existing ordering or escaped carets, and requests with other
 custom parameters, use the normal full-load path instead. `resume_order`

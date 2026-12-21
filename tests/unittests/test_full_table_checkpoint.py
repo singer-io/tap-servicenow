@@ -462,7 +462,34 @@ class TestFullTableCheckpoint(unittest.TestCase):
         self.assertEqual(self.states, [])
         self.assertTrue(all("sysparm_query" not in request for request in self.source.requests))
 
-    def test_checkpoint_state_excludes_child_mutations_and_follows_children(self):
+    def test_selecting_full_table_child_invalidates_parent_checkpoint(self):
+        with patch("tap_servicenow.streams.abstracts.write_record") as write:
+            def interrupted(_name, record):
+                if record == row(3):
+                    raise OSError("interrupted")
+            write.side_effect = interrupted
+            with self.assertRaises(OSError):
+                self.stream.sync({}, self.transformer)
+        saved = copy.deepcopy(self.states[-1])
+        self.states.clear()
+        self.records.clear()
+        child = self.make_stream()
+        child.sync = MagicMock()
+        stream = self.make_stream()
+        stream.child_to_sync = [child]
+        stream.sync(saved, self.transformer)
+        self.assertEqual(self.states, [{}])
+        self.assertEqual(self.records, self.source.rows)
+        self.assertEqual(child.sync.call_count, len(self.source.rows))
+        self.assertEqual(saved, {})
+
+    def test_declared_child_without_selection_prevents_checkpoint(self):
+        self.stream.children = ["child"]
+        self.stream.sync({}, self.transformer)
+        self.assertEqual(self.records, self.source.rows)
+        self.assertEqual(self.states, [])
+
+    def test_full_table_child_runs_without_parent_checkpoint(self):
         child = self.make_stream()
         child.tap_stream_id = "child"
         def child_sync(state, **_):
@@ -470,18 +497,10 @@ class TestFullTableCheckpoint(unittest.TestCase):
             state["child_progress"] = True
         child.sync = MagicMock(side_effect=child_sync)
         self.stream.child_to_sync = [child]
-        child_counts = []
         state = {"bookmarks": {"other": {"watermark": 1}}}
-        with patch("tap_servicenow.streams.abstracts.singer.write_state") as write_state:
-            def save_state(state):
-                child_counts.append(child.sync.call_count)
-                self.states.append(copy.deepcopy(state))
-            write_state.side_effect = save_state
-            self.stream.sync(state, self.transformer)
+        self.stream.sync(state, self.transformer)
         self.assertEqual(child.sync.call_count, len(self.source.rows))
-        self.assertEqual(child_counts, [2, 4, 6, 7])
-        self.assertTrue(all("child_progress" not in state for state in self.states))
-        self.assertTrue(all(state["bookmarks"]["other"]["watermark"] == 1 for state in self.states))
+        self.assertEqual(self.states, [])
         self.assertEqual(state["bookmarks"]["other"]["watermark"], 2)
 
     def test_incremental_descendant_makes_stream_ineligible(self):

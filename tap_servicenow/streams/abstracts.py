@@ -652,6 +652,8 @@ class FullTableStream(BaseStream):
         if (
             parent_obj is not None
             or self.parent
+            or self.children
+            or self.child_to_sync
             or not self.is_selected()
             or not getattr(self, "is_dynamic", False)
             or type(self).get_records is not BaseStream.get_records
@@ -671,16 +673,7 @@ class FullTableStream(BaseStream):
         ):
             return False
 
-        def has_bookmarked_descendant(stream):
-            return any(
-                not isinstance(child, FullTableStream)
-                or type(child).sync is not FullTableStream.sync
-                or type(child).get_records is not BaseStream.get_records
-                or has_bookmarked_descendant(child)
-                for child in stream.child_to_sync
-            )
-
-        return not has_bookmarked_descendant(self)
+        return True
 
     def _check_resume_query(self, cursor, original_count, offset=None):
         key = self.key_properties[0]
