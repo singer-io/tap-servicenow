@@ -91,6 +91,55 @@ This tap:
     > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
     ```
 
+### Resuming interrupted FULL_TABLE streams
+
+Selected root FULL_TABLE streams can checkpoint after each completed page.
+The tap orders records by their primary key and resumes with a strict
+greater-than filter.
+For example, an interrupted stream selecting only `sys_id` may have this state:
+
+```json
+{
+  "bookmarks": {
+    "example_table": {
+      "resume_after": "0123456789abcdef0123456789abcdef",
+      "resume_order": "sys_id asc;projection_sha256=7507e299119d658828309293431ace89df54efa16b58d6acc89399b59958a88d"
+    }
+  }
+}
+```
+
+The tap removes these fields after a successful load. It preserves unrelated
+state and does not change incremental bookmarks. A partially processed page
+can be re-read after an interruption.
+
+Checkpointing requires the standard dynamic table read path, a single named
+string primary key with lowercase 32-character hexadecimal values, a reliable
+count, and a working ordered range query. Keys of other types and composite
+keys fall back to a normal full load. Discovery currently assigns `sys_id` as
+the primary key to every discovered table. When both catalog key properties
+and `table-key-properties` metadata are present, they must agree. Streams with
+children are excluded, regardless of child selection or replication method.
+Existing encoded filters are retained, including `^OR` and `^NQ` branches;
+queries with an existing ordering or escaped carets, and requests with other
+custom parameters, use the normal full-load path instead. `resume_order`
+contains a hash of the requested fields and, for filtered streams, a hash of
+the filter. A changed projection or filter invalidates the checkpoint; older
+checkpoints without the projection hash also restart as a full load. The tap
+checks the range query and count before checkpointing each page and verifies that keys
+are present, well-formed and strictly increasing. If a check fails or saved
+state is invalid, it clears the checkpoint and restarts the full load. Source
+errors during ordinary data requests still fail the sync.
+
+Fresh loads of tables of at most one page use the ordinary full-load path and
+incur no extra checkpoint requests. Larger eligible tables are requested in
+primary-key order and incur up to two verification requests per checkpoint.
+Resume positions are logged as primary-key values. A saved position has no expiry: rows
+inserted before it while a sync is interrupted are not picked up until a
+subsequent full load. Runtime checks cannot prove that a source will not
+silently violate ordering or filtering on a later page. Target behavior after
+an interruption must be validated separately.
+
 6. Test the Tap
     While developing the servicenow tap, the following utilities were run in accordance with Singer.io best practices:
     Pylint to improve [code quality](https://github.com/singer-io/getting-started/blob/master/docs/BEST_PRACTICES.md#code-quality):
